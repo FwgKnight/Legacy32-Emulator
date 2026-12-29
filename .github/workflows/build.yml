@@ -1,0 +1,146 @@
+name: Build unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+permissions:
+  contents: read
+concurrency:
+  group: legacy32-ipa
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 50
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Get pinned open-source emulator
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v1.6.1 --recurse-submodules --shallow-submodules https://github.com/iDared32bit-emu/iDared32bit.git emulator
+          test "$(git -C emulator rev-parse HEAD)" = 5df86d427715fab5b311595bf31ac5023b5c7458
+          git -C emulator submodule status --recursive
+          mkdir -p output
+      - name: Prepare toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustc --version
+          cargo --version
+          cmake --version
+      - name: Apply independent branding and portability
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd emulator
+          python3 - <<'PY'
+          # Original branding for Legacy32; preserve upstream copyright notices.
+          from pathlib import Path
+          import struct, zlib
+
+          def png_image(path, w, h):
+              def chunk(t, d):
+                  return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t+d) & 0xffffffff)
+              pixel_rows = []
+              for y in range(h):
+                  row = bytearray([0])
+                  for x in range(w):
+                      u, v = x/w, y/h
+                      color = (12+int(17*v), 26+int(20*v), 55+int(28*v))
+                      # Original geometric chip motif: cyan traces, navy center.
+                      if (0.28 <= u <= 0.72 and 0.28 <= v <= 0.72):
+                          color = (36, 213, 190)
+                          if 0.32 <= u <= 0.68 and 0.32 <= v <= 0.68:
+                              color = (19, 54, 86)
+                          if 0.42 <= u <= 0.58 and 0.42 <= v <= 0.58:
+                              color = (36, 213, 190)
+                      for c in (0.34, 0.42, 0.5, 0.58, 0.66):
+                          if (abs(u-c)<0.009 and (0.15 < v < 0.28 or 0.72 < v < 0.85)) or (abs(v-c)<0.009 and (0.15 < u < 0.28 or 0.72 < u < 0.85)):
+                              color = (90, 215, 235)
+                      row.extend(color)
+                  pixel_rows.append(bytes(row))
+              path.write_bytes(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(b"".join(pixel_rows),9))+chunk(b"IEND",b""))
+          for file in (
+              "iphone/iDared32bit/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+              "iphone/iDared32bit/Assets.xcassets/AppPickerLogo.imageset/AppPickerLogo@3x.png",
+              "res/icon.png",
+          ):
+              target=Path(file)
+              assert target.is_file(), file
+              png_image(target,1024 if "AppIcon" in file else 512,1024 if "AppIcon" in file else 512)
+          p=Path("iphone/iDared32bit.xcodeproj/project.pbxproj")
+          s=p.read_text()
+          assert s.count("org.alexmartin.idared32bit") == 2
+          s=s.replace("org.alexmartin.idared32bit","org.legacy32.emulator")
+          s=s.replace('INFOPLIST_KEY_CFBundleDisplayName = "iDared 32bit";','INFOPLIST_KEY_CFBundleDisplayName = "Legacy32";')
+          # Subprojects and notices are relative to the project directory.
+          s=s.replace('sourceTree = "<absolute>";','sourceTree = SOURCE_ROOT;')
+          p.write_text(s)
+          p=Path("iphone/iDared32bit/AppPicker.swift")
+          s=p.read_text()
+          s=s.replace('Text("iDared 32bit")','Text("Legacy32")')
+          s=s.replace('Image("AppPickerLogo")\n                    .resizable()','Text("Legacy32").font(.system(size: 24, weight: .black)).lineLimit(1).minimumScaleFactor(0.5)')
+          # Text does not support scaledToFit as Image's resizable mode does; View modifier is available.
+          s=s.replace('Text("iDared 32bit Website")','Text("Upstream iDared Project")')
+          p.write_text(s)
+          p=Path("src/lib.rs")
+          s=p.read_text().replace('"iDared 32bit {}{}{} — https://idared32bit-emu.com/"','"Legacy32 {}{}{} — independent iDared32bit-based build"')
+          p.write_text(s)
+          PY
+          git diff --binary > ../output/Legacy32-source.patch
+          cp LICENSE ../output/MPL-2.0-LICENSE.txt
+          cp dylibs/README.md ../output/guest-library-sources.md
+          printf '%s\n' 'Source: https://github.com/iDared32bit-emu/iDared32bit/tree/5df86d427715fab5b311595bf31ac5023b5c7458' 'Build/patch: https://github.com/FwgKnight/Legacy32-Emulator' 'No games included; this is an unsigned independent build.' > ../output/SOURCE.txt
+      - name: Compile ARM64 iPhone application
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd emulator
+          xcodebuild -project iphone/iDared32bit.xcodeproj -scheme 'iDared 32bit' -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/Legacy32Build" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO build 2>&1 | tee ../output/build.log
+      - name: Package and verify IPA
+        shell: bash
+        run: |
+          set -euxo pipefail
+          APP="$RUNNER_TEMP/Legacy32Build/Build/Products/Release-iphoneos/iDared 32bit.app"
+          test -d "$APP"
+          mkdir -p package/Payload
+          ditto "$APP" package/Payload/Legacy32.app
+          APP=package/Payload/Legacy32.app
+          rm -rf "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")" = 'org.legacy32.emulator'
+          test -f "$APP/$EXEC"
+          lipo -verify_arch arm64 "$APP/$EXEC"
+          file "$APP/$EXEC"
+          (cd package && ditto -c -k --sequesterRsrc --keepParent Payload ../output/Legacy32-v1.6.1.ipa)
+          unzip -tq output/Legacy32-v1.6.1.ipa
+          shasum -a 256 output/Legacy32-v1.6.1.ipa | tee output/SHA256.txt
+      - name: Upload unsigned IPA and source modification notices
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: Legacy32-v1.6.1-unsigned
+          path: |
+            output/Legacy32-v1.6.1.ipa
+            output/SHA256.txt
+            output/Legacy32-source.patch
+            output/MPL-2.0-LICENSE.txt
+            output/guest-library-sources.md
+            output/SOURCE.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Legacy32-build-log
+          path: output/build.log
+          if-no-files-found: ignore
+          retention-days: 7
