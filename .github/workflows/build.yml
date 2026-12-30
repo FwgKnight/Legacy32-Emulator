@@ -40,7 +40,7 @@ jobs:
         run: |
           set -euxo pipefail
           cd emulator
-          python3 - <<'PY'
+          python3 -u - <<'PY' 2>&1 | tee ../output/branding.log
           # Original branding for Legacy32; preserve upstream copyright notices.
           from pathlib import Path
           import struct, zlib
@@ -73,28 +73,43 @@ jobs:
               "res/icon.png",
           ):
               target=Path(file)
-              assert target.is_file(), file
+              if not target.is_file():
+                  raise FileNotFoundError(f"Missing upstream branding asset: {file}")
               png_image(target,1024 if "AppIcon" in file else 512,1024 if "AppIcon" in file else 512)
+              print(f"Replaced artwork: {file}", flush=True)
           p=Path("iphone/iDared32bit.xcodeproj/project.pbxproj")
           s=p.read_text()
-          assert s.count("org.alexmartin.idared32bit") == 2
-          s=s.replace("org.alexmartin.idared32bit","org.legacy32.emulator")
-          s=s.replace('INFOPLIST_KEY_CFBundleDisplayName = "iDared 32bit";','INFOPLIST_KEY_CFBundleDisplayName = "Legacy32";')
-          # Subprojects and notices are relative to the project directory.
-          s=s.replace('sourceTree = "<absolute>";','sourceTree = SOURCE_ROOT;')
+          def replace_required(text, before, after, context):
+              count = text.count(before)
+              if count == 0:
+                  raise RuntimeError(f"{context}: expected setting {before!r} not found")
+              updated = text.replace(before, after)
+              if updated.count(after) < count or before in updated:
+                  raise RuntimeError(f"{context}: replacement verification failed")
+              print(f"{context}: updated {count} occurrence(s)", flush=True)
+              return updated
+          s=replace_required(s, "PRODUCT_BUNDLE_IDENTIFIER = org.alexmartin.idared32bit;", "PRODUCT_BUNDLE_IDENTIFIER = org.legacy32.emulator;", "bundle identifier")
+          s=replace_required(s, 'INFOPLIST_KEY_CFBundleDisplayName = "iDared 32bit";', 'INFOPLIST_KEY_CFBundleDisplayName = "Legacy32";', "display name")
+          # The pinned project has three relative references marked absolute.
+          s=replace_required(s, 'sourceTree = "<absolute>";', 'sourceTree = SOURCE_ROOT;', "relative project references")
+          if "org.alexmartin.idared32bit" in s:
+              raise RuntimeError("Old bundle identifier remains in Xcode project")
           p.write_text(s)
+          print(f"Validated settings in {p}", flush=True)
           p=Path("iphone/iDared32bit/AppPicker.swift")
           s=p.read_text()
           s=s.replace('Text("iDared 32bit")','Text("Legacy32")')
-          s=s.replace('Image("AppPickerLogo")\n                    .resizable()','Text("Legacy32").font(.system(size: 24, weight: .black)).lineLimit(1).minimumScaleFactor(0.5)')
-          # Text does not support scaledToFit as Image's resizable mode does; View modifier is available.
+          # Retain the upstream Image view; its asset is now our independent artwork.
           s=s.replace('Text("iDared 32bit Website")','Text("Upstream iDared Project")')
           p.write_text(s)
           p=Path("src/lib.rs")
           s=p.read_text().replace('"iDared 32bit {}{}{} — https://idared32bit-emu.com/"','"Legacy32 {}{}{} — independent iDared32bit-based build"')
           p.write_text(s)
           PY
-          git diff --binary > ../output/Legacy32-source.patch
+          plutil -lint iphone/iDared32bit.xcodeproj/project.pbxproj 2>&1 | tee ../output/project-validation.log
+          git diff --check
+          # Text patch only: the workflow independently regenerates artwork.
+          git diff -- iphone/iDared32bit.xcodeproj/project.pbxproj iphone/iDared32bit/AppPicker.swift src/lib.rs > ../output/Legacy32-source.patch
           cp LICENSE ../output/MPL-2.0-LICENSE.txt
           cp dylibs/README.md ../output/guest-library-sources.md
           printf '%s\n' 'Source: https://github.com/iDared32bit-emu/iDared32bit/tree/5df86d427715fab5b311595bf31ac5023b5c7458' 'Build/patch: https://github.com/FwgKnight/Legacy32-Emulator' 'No games included; this is an unsigned independent build.' > ../output/SOURCE.txt
@@ -141,6 +156,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Legacy32-build-log
-          path: output/build.log
+          path: |
+            output/build.log
+            output/branding.log
+            output/project-validation.log
           if-no-files-found: ignore
           retention-days: 7
